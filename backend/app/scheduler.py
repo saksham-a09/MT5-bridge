@@ -71,6 +71,37 @@ def run_heartbeat_and_balancing():
         cursor = conn.execute("SELECT * FROM worker_nodes WHERE status = 'online'")
         online_nodes = [dict(r) for r in cursor.fetchall()]
 
+        # 1b. Stale Telemetry Reaper: Disconnect accounts whose telemetry has stalled > 20s
+        # Telemetry is published every 2s by worker nodes. If an account has not synced
+        # in > 20 seconds, or its assigned node is offline/unassigned, mark is_connected = 0.
+        cursor = conn.execute("SELECT login, last_sync FROM account_telemetry WHERE is_connected = 1")
+        stale_logins = []
+        for r in cursor.fetchall():
+            l_login = r["login"]
+            l_sync = r["last_sync"]
+            if not l_sync:
+                stale_logins.append(l_login)
+                continue
+            sync_dt = parse_iso(l_sync)
+            if (now - sync_dt).total_seconds() > 20:
+                stale_logins.append(l_login)
+
+        if stale_logins:
+            placeholders = ",".join(["?"] * len(stale_logins))
+            conn.execute(f"UPDATE account_telemetry SET is_connected = 0 WHERE login IN ({placeholders})", stale_logins)
+
+        # Also disconnect accounts assigned to offline nodes or unassigned or stopped
+        conn.execute("""
+            UPDATE account_telemetry 
+            SET is_connected = 0 
+            WHERE is_connected = 1 AND login IN (
+                SELECT a.login 
+                FROM accounts a 
+                LEFT JOIN worker_nodes w ON a.assigned_node_id = w.node_id 
+                WHERE a.assigned_node_id IS NULL OR w.status != 'online' OR a.status != 'active'
+            )
+        """)
+
         # 2. Check accounts needing assignment
         cursor = conn.execute("""
         SELECT a.login, a.target_node_id, a.assigned_node_id, w.status as assigned_status

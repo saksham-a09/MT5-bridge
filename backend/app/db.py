@@ -402,10 +402,11 @@ def create_account(login: int, password: str, server: str, name: str = "", targe
             updated_at=excluded.updated_at
         """, (login, password, server, name, target_node_id, expert, symbol, timeframe, now, now))
 
-        # Ensure telemetry row exists
+        # Ensure telemetry row exists and starts in disconnected state until verified
         conn.execute("""
-        INSERT OR IGNORE INTO account_telemetry (login, is_connected, server, last_sync)
+        INSERT INTO account_telemetry (login, is_connected, server, last_sync)
         VALUES (?, 0, ?, ?)
+        ON CONFLICT(login) DO UPDATE SET is_connected = 0
         """, (login, server, now))
         add_log(f"Account {login} ({server}) added/updated in database.", source="DB", conn=conn)
 
@@ -478,8 +479,9 @@ def create_accounts_bulk(accounts_data: List[Dict[str, Any]], overwrite_existing
                     """, (login, password, server, name, target_node_id, expert, symbol, timeframe, now, now))
 
                     conn.execute("""
-                        INSERT OR IGNORE INTO account_telemetry (login, is_connected, server, last_sync)
+                        INSERT INTO account_telemetry (login, is_connected, server, last_sync)
                         VALUES (?, 0, ?, ?)
+                        ON CONFLICT(login) DO UPDATE SET is_connected = 0
                     """, (login, server, now))
                     results["created"] += 1
 
@@ -699,9 +701,9 @@ def get_dashboard_summary() -> Dict[str, Any]:
             COUNT(*) as total_accounts,
             SUM(CASE WHEN a.status = 'active' THEN 1 ELSE 0 END) as active_accounts,
             SUM(CASE WHEN t.is_connected = 1 THEN 1 ELSE 0 END) as connected_accounts,
-            SUM(COALESCE(t.balance, 0.0)) as total_balance,
-            SUM(COALESCE(t.equity, 0.0)) as total_equity,
-            SUM(COALESCE(t.profit, 0.0)) as total_profit
+            SUM(CASE WHEN t.is_connected = 1 THEN COALESCE(t.balance, 0.0) ELSE 0.0 END) as total_balance,
+            SUM(CASE WHEN t.is_connected = 1 THEN COALESCE(t.equity, 0.0) ELSE 0.0 END) as total_equity,
+            SUM(CASE WHEN t.is_connected = 1 THEN COALESCE(t.profit, 0.0) ELSE 0.0 END) as total_profit
         FROM accounts a
         LEFT JOIN account_telemetry t ON a.login = t.login
         """)
