@@ -12,6 +12,11 @@ from .db import (
 
 logger = logging.getLogger("TradeCopierEngine")
 
+VALID_PENDING_ORDER_TYPES = {
+    "BUY_LIMIT", "SELL_LIMIT", "BUY_STOP", "SELL_STOP",
+    "BUY_STOP_LIMIT", "SELL_STOP_LIMIT"
+}
+
 class TradeCopierEngine:
     def __init__(self):
         # Cache of known master positions: login -> { ticket: dict }
@@ -182,9 +187,12 @@ class TradeCopierEngine:
                         grp, s, master_acc, slave_acc, symbol_mappings, max_slippage, copy_sl_tp
                     )
 
-        # 3. Process Master PENDING orders
+        # 3. Process Master PENDING orders (strict check for actual limit/stop types)
         master_pending = master_acc.get("pending_orders", [])
-        curr_master_pending_map = {int(o["ticket"]): o for o in master_pending if "ticket" in o}
+        curr_master_pending_map = {
+            int(o["ticket"]): o for o in master_pending
+            if "ticket" in o and str(o.get("type", "")).upper() in VALID_PENDING_ORDER_TYPES
+        }
         prev_master_pending_map = self.master_pending_cache.get(master_login, {})
         self.master_pending_cache[master_login] = curr_master_pending_map
 
@@ -337,7 +345,7 @@ class TradeCopierEngine:
         max_slippage: int,
         copy_sl_tp: bool
     ):
-        key = (master_ticket, slave_login)
+        key = ("OPEN", master_ticket, slave_login)
         now_ts = time.time()
         # Prevent rapid duplicate dispatches (10-second cooldown per master ticket + slave)
         if key in self.action_timestamps and (now_ts - self.action_timestamps[key]) < 10:
@@ -404,7 +412,7 @@ class TradeCopierEngine:
 
         # Check if SL or TP deviates significantly (more than 1 point diff)
         if abs(m_sl - s_sl) > 0.0001 or abs(m_tp - s_tp) > 0.0001:
-            key = (master_ticket, slave_login, "mod")
+            key = ("MODIFY_SLTP", master_ticket, slave_login)
             now_ts = time.time()
             if key in self.action_timestamps and (now_ts - self.action_timestamps[key]) < 3:
                 return
@@ -437,7 +445,7 @@ class TradeCopierEngine:
         master_ticket: int,
         old_m_pos: Dict[str, Any]
     ):
-        key = (master_ticket, slave_login)
+        key = ("CLOSE", master_ticket, slave_login)
         now_ts = time.time()
         if key in self.action_timestamps and (now_ts - self.action_timestamps[key]) < 2:
             return
@@ -487,7 +495,16 @@ class TradeCopierEngine:
         max_slippage: int,
         copy_sl_tp: bool
     ):
-        key = (master_ticket, slave_login)
+        master_symbol = m_order.get("symbol", "")
+        slave_symbol = self.map_symbol(master_symbol, symbol_mappings)
+        order_type = str(m_order.get("type", "BUY_LIMIT")).upper()
+        if order_type not in VALID_PENDING_ORDER_TYPES:
+            logger.warning(
+                f"Ignored invalid pending order type '{order_type}' for Master #{master_ticket} -> Slave {slave_login}"
+            )
+            return
+
+        key = ("PLACE_PENDING", master_ticket, slave_login)
         now_ts = time.time()
         # Prevent rapid duplicate dispatches
         if key in self.action_timestamps and (now_ts - self.action_timestamps[key]) < 10:
@@ -496,10 +513,6 @@ class TradeCopierEngine:
         node_id = slave_acc.get("assigned_node_id")
         if not node_id:
             return
-
-        master_symbol = m_order.get("symbol", "")
-        slave_symbol = self.map_symbol(master_symbol, symbol_mappings)
-        order_type = str(m_order.get("type", "BUY_LIMIT")).upper()
         master_vol = float(m_order.get("volume", 0.01))
 
         slave_vol = self.calculate_slave_volume(
@@ -563,7 +576,7 @@ class TradeCopierEngine:
         sl_tp_changed = copy_sl_tp and (abs(m_sl - s_sl) > 0.0001 or abs(m_tp - s_tp) > 0.0001)
 
         if price_changed or sl_tp_changed:
-            key = (master_ticket, slave_login, "mod_pending")
+            key = ("MODIFY_PENDING", master_ticket, slave_login)
             now_ts = time.time()
             if key in self.action_timestamps and (now_ts - self.action_timestamps[key]) < 3:
                 return
@@ -598,7 +611,7 @@ class TradeCopierEngine:
         master_ticket: int,
         old_m_order: Dict[str, Any]
     ):
-        key = (master_ticket, slave_login)
+        key = ("CANCEL_PENDING", master_ticket, slave_login)
         now_ts = time.time()
         if key in self.action_timestamps and (now_ts - self.action_timestamps[key]) < 2:
             return
@@ -644,6 +657,9 @@ class TradeCopierEngine:
         master_ticket = data.get("master_ticket")
         slave_ticket = data.get("slave_ticket")
         exec_ms = data.get("execution_ms", 0)
+
+        if status != "success" and master_ticket and slave_login:
+            self.action_timestamps.pop((action, master_ticket, slave_login), None)
 
         if action == "OPEN":
             if status == "success":

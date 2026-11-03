@@ -1057,11 +1057,13 @@ class MT5Worker:
                             })
                         data["open_positions"] = pos_list
 
-                    # Pending orders
+                    # Pending orders (Limits & Stops only, exclude transient market orders BUY=0, SELL=1)
                     orders = mt5.orders_get()
                     orders_list = []
                     if orders:
                         for o in orders:
+                            if getattr(o, "type", None) in (0, 1):
+                                continue  # Exclude transient market orders (BUY=0, SELL=1)
                             type_name = ORDER_TYPE_NAMES.get(o.type, "PENDING")
                             orders_list.append({
                                 "ticket": o.ticket,
@@ -1185,6 +1187,7 @@ class MT5Worker:
         order_sig = tuple(sorted(
             (o.ticket, o.symbol, o.type, round(getattr(o, 'volume_current', o.volume_initial), 2), round(o.price_open, 5), round(o.sl, 5), round(o.tp, 5), round(getattr(o, "price_stoplimit", 0.0), 5))
             for o in (orders or ())
+            if getattr(o, "type", None) not in (0, 1)
         ))
         curr_sig = (pos_sig, order_sig)
 
@@ -1225,6 +1228,8 @@ class MT5Worker:
             except Exception:
                 orders = ()
         for o in (orders or ()):
+            if getattr(o, "type", None) in (0, 1):
+                continue  # Exclude transient market orders (BUY=0, SELL=1)
             type_name = ORDER_TYPE_NAMES.get(o.type, "PENDING")
             orders_list.append({
                 "ticket": o.ticket,
@@ -1902,14 +1907,10 @@ class MT5Worker:
                         connected = self.check_connection()
                         if not connected:
                             try:
-                                if mt5 and mt5.terminal_info() is None:
+                                if mt5 and mt5.terminal_info() is None and not getattr(self, "_auth_failed", False):
                                     self.logger.warning("MT5 API detached. Reconnecting...")
                                     if self.connect_mt5():
                                         connected = self.check_connection()
-                                    if not getattr(self, "_auth_failed", False):
-                                        self.logger.warning("MT5 API detached. Reconnecting...")
-                                        if self.connect_mt5():
-                                            connected = self.check_connection()
                             except Exception:
                                 pass
 
@@ -1928,7 +1929,6 @@ class MT5Worker:
                         self.collect_telemetry(force_error=err_msg)
 
                         consecutive_failures += 1
-                        if consecutive_failures >= 15:
                         if not getattr(self, "_auth_failed", False) and consecutive_failures >= 30:
                             self.logger.error("Persistent connection failure. Restarting terminal...")
                             self.restart_terminal()
