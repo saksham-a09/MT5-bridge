@@ -93,8 +93,8 @@ docker run -d \
     -e "FAST_POLL_INTERVAL=0.08" \
     -e "COMMAND_POLL_INTERVAL=0.15" \
     -e "TELEMETRY_INTERVAL=2.0" \
-    -e "SPAWN_STAGGER_DELAY=6.0" \
-    -e "SPAWN_TIMEOUT=35.0" \
+    -e "SPAWN_STAGGER_DELAY=${SPAWN_STAGGER_DELAY:-2.0}" \
+    -e "SPAWN_TIMEOUT=${SPAWN_TIMEOUT:-25.0}" \
     "${IMAGE_NAME}"
 
 echo ""

@@ -816,8 +816,17 @@ class MT5Worker:
                 creationflags=creation_flags
             )
             self.logger.info(f"MT5 spawned (PID: {self.mt5_process.pid})")
-            startup_wait = 18 if is_wine() else 10
-            time.sleep(startup_wait)
+
+            # Active readiness polling instead of blind 18s sleep
+            # Initial 1.5s grace period guarantees Wine has cleanly forked and mapped binary (prevents collision)
+            time.sleep(1.5)
+            max_wait = 12 if is_wine() else 8
+            start_wait = time.time()
+            while time.time() - start_wait < max_wait:
+                if self.is_terminal_running():
+                    time.sleep(0.5)
+                    break
+                time.sleep(0.5)
             return True
         except Exception as e:
             self.logger.error(f"Failed to launch MT5 process: {e}")

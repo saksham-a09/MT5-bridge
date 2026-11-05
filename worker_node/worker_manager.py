@@ -117,7 +117,7 @@ def api_request(method, url, data=None, headers=None, timeout=10):
 class WorkerManager:
     def __init__(self, hub_url, node_id, node_name, api_key, master_mt5, clients_dir,
                  max_terminals=25, poll_interval=8, heartbeat_interval=10,
-                 spawn_stagger_delay=6.0, spawn_timeout=35.0):
+                 spawn_stagger_delay=2.0, spawn_timeout=25.0):
         self.hub_url = hub_url.rstrip("/")
         self.node_id = node_id
         self.node_name = node_name
@@ -703,9 +703,28 @@ class WorkerManager:
         if len(self.running_workers) >= self.max_terminals:
             return
 
-        # Enforce stagger cooldown between spawns
+        # Enforce stagger cooldown between spawns (prevents process and Wine collisions)
         if now - self.last_spawn_time < self.spawn_stagger_delay:
             return
+
+        # Dynamic System Load Safeguard: Prevent overwhelming the host computer
+        try:
+            cur_cpu = psutil.cpu_percent(interval=None)
+            cur_ram = psutil.virtual_memory().percent
+            if cur_cpu > 80.0:
+                if not getattr(self, "_cpu_throttle_logged", False):
+                    self.log(f"[Throttle] Host CPU load is high ({cur_cpu:.1f}% > 80%). Pausing spawn to prevent overwhelming computer...", level="WARNING")
+                    self._cpu_throttle_logged = True
+                return
+            if cur_ram > 85.0:
+                if not getattr(self, "_ram_throttle_logged", False):
+                    self.log(f"[Throttle] Host RAM usage is high ({cur_ram:.1f}% > 85%). Pausing spawn to prevent memory exhaustion...", level="WARNING")
+                    self._ram_throttle_logged = True
+                return
+            self._cpu_throttle_logged = False
+            self._ram_throttle_logged = False
+        except Exception:
+            pass
 
         login = self.spawn_queue.pop(0)
         creds = self.spawn_queue_configs.pop(login, None)
@@ -1017,8 +1036,8 @@ if __name__ == "__main__":
     parser.add_argument("--clients-dir", default=os.getenv("CLIENTS_DIR", os.path.join(script_dir, "CLIENTS")), help="Folder for clones")
     parser.add_argument("--max-terminals", type=int, default=int(os.getenv("MAX_TERMINALS", "25")), help="Capacity limit")
     parser.add_argument("--poll-interval", type=int, default=int(os.getenv("POLL_INTERVAL", "8")), help="Poll interval in seconds")
-    parser.add_argument("--spawn-stagger", type=float, default=float(os.getenv("SPAWN_STAGGER_DELAY", "6.0")), help="Cooldown seconds between sequential terminal spawns")
-    parser.add_argument("--spawn-timeout", type=float, default=float(os.getenv("SPAWN_TIMEOUT", "35.0")), help="Max seconds to wait for a spawning terminal to initialize")
+    parser.add_argument("--spawn-stagger", type=float, default=float(os.getenv("SPAWN_STAGGER_DELAY", "2.0")), help="Cooldown seconds between sequential terminal spawns")
+    parser.add_argument("--spawn-timeout", type=float, default=float(os.getenv("SPAWN_TIMEOUT", "25.0")), help="Max seconds to wait for a spawning terminal to initialize")
 
     args = parser.parse_args()
 
