@@ -1,0 +1,25 @@
+version: '3.8'
+
+services:
+  emergency-sweeper:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mt5-emergency-sweeper:latest
+    container_name: mt5-emergency-sweeper
+    restart: unless-stopped
+    network_mode: "host"
+    environment:
+      - DISPLAY=:105
+      - WINEDEBUG=-all
+      - WINEARCH=win64
+      - WINEPREFIX=/root/.wine
+    volumes:
+      - /home/ssolankih1/MT5-bridge:/app_data
+      - mt5-bridge_hub-db-data:/hub_data:ro
+    command: ["--daemon"]
+
+volumes:
+  mt5-bridge_hub-db-data:
+    external: true
+

@@ -146,3 +146,4 @@ $RECYCLE.BIN/
 # Sublime Text
 *.sublime-workspace
 *.sublime-project
+emergency_accounts.json
