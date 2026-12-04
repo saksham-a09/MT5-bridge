@@ -848,8 +848,9 @@ class MT5Worker:
                 return False
             self._auth_failed = False
 
-        max_attempts = 3
+        max_attempts = 5
         timeout_ms = 25000
+        retry_delay = 4
 
         for attempt in range(1, max_attempts + 1):
             if not self.is_terminal_running():
@@ -893,15 +894,19 @@ class MT5Worker:
                     self.logger.info(f"Logging explicitly into {self.login_id}...")
                     if not mt5.login(self.login_id, password=self.password, server=self.server, timeout=timeout_ms):
                         err_code, err_msg = mt5.last_error()
-                        self.logger.warning(f"mt5.login() error: ({err_code}, '{err_msg}')")
-                        if err_code == -6 or "authorization failed" in str(err_msg).lower():
+                        self.logger.warning(f"mt5.login() error (attempt {attempt}/{max_attempts}): ({err_code}, '{err_msg}')")
+                        is_auth_err = (err_code == -6 or "authorization failed" in str(err_msg).lower())
+                        if attempt < max_attempts:
+                            time.sleep(retry_delay)
+                            continue
+                        if is_auth_err:
                             self.logger.error(f"Broker authorization rejected for {self.login_id}: {err_msg}. Entering 15m backoff.")
                             self._auth_failed = True
                             self._auth_fail_time = time.time()
                             self.collect_telemetry(force_error=f"Authorization failed: {err_msg}")
-                            return False
-                    else:
-                        self.logger.info(f"Logged into MT5 account {self.login_id}.")
+                        return False
+                    self.logger.info(f"Logged into MT5 account {self.login_id}.")
+                self._auth_failed = False
                 self.ensure_autotrading_enabled()
                 self.prune_market_watch()
                 self.optimize_process_priority()
@@ -915,13 +920,16 @@ class MT5Worker:
                 err_code, err_msg = mt5.last_error()
                 self.logger.warning(f"MT5 init attempt {attempt}/{max_attempts} failed: ({err_code}, '{err_msg}')")
                 if err_code == -6 or "authorization failed" in str(err_msg).lower():
+                    if attempt < max_attempts:
+                        time.sleep(retry_delay)
+                        continue
                     self.logger.error(f"Broker authorization rejected for {self.login_id}: ({err_code}, '{err_msg}'). Entering 15m backoff.")
                     self._auth_failed = True
                     self._auth_fail_time = time.time()
                     self.collect_telemetry(force_error=f"Authorization failed: {err_msg}")
                     return False
                 if attempt < max_attempts:
-                    time.sleep(3)
+                    time.sleep(retry_delay)
 
         # Track consecutive IPC timeouts and auto-recover terminal
         self._consecutive_ipc_timeouts = getattr(self, "_consecutive_ipc_timeouts", 0) + 1
