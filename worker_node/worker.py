@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 import sys
+import re
 import json
 import time
 import datetime
@@ -36,6 +37,77 @@ ORDER_TYPE_PENDING_MAP = {
     "BUY_STOP_LIMIT": 6,
     "SELL_STOP_LIMIT": 7
 }
+
+SYMBOL_ALIAS_GROUPS = [
+    {"XAUUSD", "GOLD", "GOLDMICRO"},
+    {"XAGUSD", "SILVER", "SILVERMICRO"},
+    {"US30", "DJ30", "WS30", "DOW30", "DOW", "USA30"},
+    {"USTEC", "NAS100", "NDX100", "US100", "NQ100", "USA100", "USTECH"},
+    {"US500", "SPX500", "SP500", "USA500", "SPX"},
+    {"DE40", "GER40", "DAX40", "GER30", "DE30", "DAX30", "DAX"},
+    {"UK100", "FTSE100", "FTSE"},
+    {"FR40", "FRA40", "CAC40"},
+    {"JP225", "JPN225", "NIKKEI", "N225"},
+    {"HK50", "HKG50", "HSI"},
+    {"AU200", "AUS200", "ASX200"},
+    {"USOIL", "WTI", "XTIUSD", "USOUSD", "CRUDE", "OIL"},
+    {"UKOIL", "BRENT", "XBRUSD", "UKOUSD"},
+    {"NGAS", "XNGUSD", "NATGAS"},
+    {"BTCUSD", "BITCOIN", "XBTUSD"},
+    {"ETHUSD", "ETHEREUM"},
+    {"USDX", "DXY", "DOLLAR"},
+]
+SYMBOL_ALIAS_MAP = {
+    alias: f"__ALIAS_{idx}__"
+    for idx, group in enumerate(SYMBOL_ALIAS_GROUPS)
+    for alias in group
+}
+_KNOWN_WORD_SUFFIXES = (
+    "MICRO", "CENT", "MINI", "PRIME", "ZERO", "CASH", "STD", "PRO", "ECN", "RAW", "VIP", "FX"
+)
+_KNOWN_CHAR_SUFFIXES = set("CMPIRSZABKX")
+
+
+def _extract_symbol_keys(symbol_name: str):
+    """Returns ordered (tier, key) tuples for matching broker/cent symbol variants."""
+    if not symbol_name:
+        return []
+    raw = symbol_name.strip().upper()
+    raw_no_slash = raw.replace("/", "")
+    alnum = re.sub(r"[^A-Z0-9]", "", raw_no_slash)
+    sep_left = re.split(r"[._\-#+]", raw_no_slash, maxsplit=1)[0]
+    sep_base = re.sub(r"[^A-Z0-9]", "", sep_left)
+    if len(sep_base) < 3:
+        sep_base = alnum
+
+    stem = sep_base
+    changed = True
+    while changed:
+        changed = False
+        for word in _KNOWN_WORD_SUFFIXES:
+            if stem.endswith(word) and len(stem) - len(word) >= 4:
+                stem = stem[:-len(word)]
+                changed = True
+                break
+    # Strip trailing 1-char suffix (e.g. XAUUSDc, US30c, GOLDc) without truncating 6-char FX pairs like EURGBP/USDZAR
+    if len(stem) >= 4 and stem not in SYMBOL_ALIAS_MAP and stem[-1] in _KNOWN_CHAR_SUFFIXES:
+        prefix = stem[:-1]
+        if len(stem) >= 7 or prefix[-1].isdigit() or prefix in SYMBOL_ALIAS_MAP:
+            stem = prefix
+
+    keys = []
+    if alnum:
+        keys.append((1, alnum))
+    if sep_base and sep_base != alnum:
+        keys.append((2, sep_base))
+    if stem and stem not in (alnum, sep_base):
+        keys.append((3, stem))
+    for cand in (stem, sep_base, alnum):
+        alias_key = SYMBOL_ALIAS_MAP.get(cand)
+        if alias_key:
+            keys.append((4, alias_key))
+            break
+    return keys
 
 def is_wine():
     """Detect if we are running under Wine compatibility layer."""
@@ -386,6 +458,9 @@ class MT5Worker:
             except Exception:
                 pass
         self._last_autotrading_toggle = 0
+        self._resolved_symbol_cache = {}
+        self._symbol_index = {}
+        self._symbol_index_ts = 0.0
 
         log_file = os.path.join(self.clone_dir, f"worker_{self.login_id}.log")
         
@@ -1356,8 +1431,90 @@ class MT5Worker:
         except Exception as e:
             self.logger.error(f"Error terminating processes: {e}")
 
+    def _is_symbol_tradeable(self, info):
+        disabled_mode = getattr(mt5, "SYMBOL_TRADE_MODE_DISABLED", 0)
+        return getattr(info, "trade_mode", 1) != disabled_mode
+
+    def _refresh_symbol_index(self, force=False):
+        now = time.time()
+        if not force and self._symbol_index and (now - self._symbol_index_ts < 300.0):
+            return
+        all_syms = mt5.symbols_get() or ()
+        idx = {}
+        for s in all_syms:
+            s_name = getattr(s, "name", "")
+            if not s_name:
+                continue
+            tradeable = self._is_symbol_tradeable(s)
+            for tier, key in _extract_symbol_keys(s_name):
+                idx.setdefault(key, []).append((tier, tradeable, s_name))
+        if idx:
+            self._symbol_index = idx
+            self._symbol_index_ts = now
+
+    def resolve_symbol(self, requested_symbol):
+        """Resolves master symbol (e.g. XAUUSD, GOLD, EURUSDc) to the slave broker's equivalent symbol."""
+        if not requested_symbol:
+            return requested_symbol
+        req = str(requested_symbol).strip()
+        if not mt5 or not req:
+            return req
+
+        cached = self._resolved_symbol_cache.get(req)
+        if cached:
+            mt5.symbol_select(cached, True)
+            return cached
+
+        # 1. Fast exact match if tradeable
+        mt5.symbol_select(req, True)
+        exact_info = mt5.symbol_info(req)
+        if exact_info and self._is_symbol_tradeable(exact_info):
+            self._resolved_symbol_cache[req] = exact_info.name
+            return exact_info.name
+
+        # 2. Search broker symbol index by normalized stem & alias groups
+        self._refresh_symbol_index()
+        req_keys = _extract_symbol_keys(req)
+        best_candidate = None  # (rank_tuple, symbol_name)
+        for req_tier, key in req_keys:
+            for sym_tier, tradeable, sym_name in self._symbol_index.get(key, ()):
+                # Prefer tradeable symbols first, then closest tier match, then shorter names
+                rank = (0 if tradeable else 1, req_tier, sym_tier, len(sym_name), sym_name)
+                if best_candidate is None or rank < best_candidate[0]:
+                    best_candidate = (rank, sym_name)
+
+        if best_candidate:
+            resolved = best_candidate[1]
+            mt5.symbol_select(resolved, True)
+            info = mt5.symbol_info(resolved)
+            if info and (self._is_symbol_tradeable(info) or exact_info is None):
+                self._resolved_symbol_cache[req] = resolved
+                if resolved != req:
+                    self.logger.info(f"Auto-mapped symbol '{req}' -> '{resolved}'")
+                return resolved
+
+        if exact_info:
+            self._resolved_symbol_cache[req] = exact_info.name
+            return exact_info.name
+        return req
+
+    def _get_symbol_info_and_tick(self, symbol):
+        """Selects symbol and fetches symbol_info + live tick (brief wait on newly subscribed symbols)."""
+        mt5.symbol_select(symbol, True)
+        symbol_info = mt5.symbol_info(symbol)
+        if not symbol_info:
+            return None, None
+        tick = mt5.symbol_info_tick(symbol)
+        if not tick:
+            for _ in range(5):
+                time.sleep(0.05)
+                tick = mt5.symbol_info_tick(symbol)
+                if tick:
+                    break
+        return symbol_info, tick
+
     def execute_trade_command(self, cmd_id, cmd):
-        """Executes a trade order (OPEN, CLOSE, MODIFY_SLTP) with filling mode fallbacks."""
+        """Executes a trade order (OPEN, CLOSE, MODIFY_SLTP, PENDING) with auto symbol resolution."""
         if not mt5 or not self.check_connection():
             return {"status": "failed", "error": "MT5 terminal not connected"}
 
@@ -1373,17 +1530,6 @@ class MT5Worker:
 
         start_time = time.time()
         action = str(cmd.get("action", "")).upper()
-        symbol = cmd.get("symbol", self.symbol)
-
-        # Ensure symbol is visible in Market Watch
-        mt5.symbol_select(symbol, True)
-        symbol_info = mt5.symbol_info(symbol)
-        if not symbol_info:
-            return {"status": "failed", "error": f"Symbol {symbol} not found on broker"}
-
-        tick = mt5.symbol_info_tick(symbol)
-        if not tick:
-            return {"status": "failed", "error": f"No tick price available for {symbol}"}
 
         # 1. OPEN NEW POSITION
         if action == "OPEN":
@@ -1415,6 +1561,14 @@ class MT5Worker:
                             "execution_ms": 0
                         }
                     }
+
+            req_symbol = cmd.get("symbol", self.symbol)
+            symbol = self.resolve_symbol(req_symbol)
+            symbol_info, tick = self._get_symbol_info_and_tick(symbol)
+            if not symbol_info:
+                return {"status": "failed", "action": "OPEN", "error": f"Symbol {req_symbol} not found on broker"}
+            if not tick:
+                return {"status": "failed", "action": "OPEN", "error": f"No tick price available for {symbol}"}
 
             order_type_str = str(cmd.get("order_type", "BUY")).upper()
             mt5_order_type = mt5.ORDER_TYPE_BUY if order_type_str == "BUY" else mt5.ORDER_TYPE_SELL
@@ -1539,44 +1693,59 @@ class MT5Worker:
                     }
                 }
 
+            pos_info, pos_tick = self._get_symbol_info_and_tick(target_pos.symbol)
+            if not pos_tick:
+                return {"status": "failed", "action": "CLOSE", "error": f"No tick price available for {target_pos.symbol}"}
+
             close_type = mt5.ORDER_TYPE_SELL if target_pos.type == 0 else mt5.ORDER_TYPE_BUY
-            close_price = tick.bid if target_pos.type == 0 else tick.ask
+            close_price = pos_tick.bid if target_pos.type == 0 else pos_tick.ask
 
             close_deviation = int(cmd.get("deviation", 20))
-            if "BTC" in target_pos.symbol.upper() or "ETH" in target_pos.symbol.upper() or (tick.bid > 1000):
+            if "BTC" in target_pos.symbol.upper() or "ETH" in target_pos.symbol.upper() or (pos_tick.bid > 1000):
                 close_deviation = max(close_deviation, 300)
 
-            close_request = {
-                "action": mt5.TRADE_ACTION_DEAL,
-                "position": target_pos.ticket,
-                "symbol": target_pos.symbol,
-                "volume": target_pos.volume,
-                "type": close_type,
-                "price": close_price,
-                "deviation": close_deviation,
-                "magic": target_pos.magic,
-                "comment": f"Close C:{master_ticket}",
-                "type_time": mt5.ORDER_TIME_GTC,
-                "type_filling": mt5.ORDER_FILLING_IOC
-            }
+            close_filling_modes = [mt5.ORDER_FILLING_IOC]
+            f_mode = getattr(pos_info, "filling_mode", 0) if pos_info else 0
+            if f_mode & 1:
+                close_filling_modes.append(mt5.ORDER_FILLING_FOK)
+            close_filling_modes.append(mt5.ORDER_FILLING_RETURN)
+            close_filling_modes = list(dict.fromkeys(close_filling_modes))
 
-            res = mt5.order_send(close_request)
-            if res and res.retcode == mt5.TRADE_RETCODE_DONE:
-                exec_ms = int((time.time() - start_time) * 1000)
-                self.logger.info(f"CLOSE SUCCESS Ticket #{target_pos.ticket} in {exec_ms}ms")
-                return {
-                    "status": "success",
-                    "action": "CLOSE",
-                    "data": {
-                        "master_ticket": master_ticket,
-                        "slave_ticket": target_pos.ticket,
-                        "profit": target_pos.profit,
-                        "execution_ms": exec_ms
-                    }
+            res = None
+            for f in close_filling_modes:
+                close_request = {
+                    "action": mt5.TRADE_ACTION_DEAL,
+                    "position": target_pos.ticket,
+                    "symbol": target_pos.symbol,
+                    "volume": target_pos.volume,
+                    "type": close_type,
+                    "price": close_price,
+                    "deviation": close_deviation,
+                    "magic": target_pos.magic,
+                    "comment": f"Close C:{master_ticket}",
+                    "type_time": mt5.ORDER_TIME_GTC,
+                    "type_filling": f
                 }
-            else:
-                err_msg = f"Close failed: retcode={getattr(res, 'retcode', 'N/A')}"
-                return {"status": "failed", "action": "CLOSE", "error": err_msg}
+
+                res = mt5.order_send(close_request)
+                if res and res.retcode == mt5.TRADE_RETCODE_DONE:
+                    exec_ms = int((time.time() - start_time) * 1000)
+                    self.logger.info(f"CLOSE SUCCESS Ticket #{target_pos.ticket} ({target_pos.symbol}) in {exec_ms}ms")
+                    return {
+                        "status": "success",
+                        "action": "CLOSE",
+                        "data": {
+                            "master_ticket": master_ticket,
+                            "slave_ticket": target_pos.ticket,
+                            "profit": target_pos.profit,
+                            "execution_ms": exec_ms
+                        }
+                    }
+                if res and res.retcode != getattr(mt5, "TRADE_RETCODE_INVALID_FILL", 10030):
+                    break
+
+            err_msg = f"Close failed: retcode={getattr(res, 'retcode', 'N/A')}"
+            return {"status": "failed", "action": "CLOSE", "error": err_msg}
 
         # 3. MODIFY SL/TP
         elif action == "MODIFY_SLTP":
@@ -1660,6 +1829,12 @@ class MT5Worker:
                             "execution_ms": 0
                         }
                     }
+
+            req_symbol = cmd.get("symbol", self.symbol)
+            symbol = self.resolve_symbol(req_symbol)
+            symbol_info, _ = self._get_symbol_info_and_tick(symbol)
+            if not symbol_info:
+                return {"status": "failed", "action": "PLACE_PENDING", "error": f"Symbol {req_symbol} not found on broker"}
 
             order_type_str = str(cmd.get("order_type", "BUY_LIMIT")).upper()
             mt5_order_type = ORDER_TYPE_PENDING_MAP.get(order_type_str)
@@ -1758,7 +1933,8 @@ class MT5Worker:
             if not target_order:
                 return {"status": "failed", "action": "MODIFY_PENDING", "error": "Pending order not found"}
 
-            digits = getattr(symbol_info, "digits", 5)
+            ord_symbol_info = mt5.symbol_info(target_order.symbol)
+            digits = getattr(ord_symbol_info, "digits", 5) if ord_symbol_info else 5
             new_price = round(float(cmd.get("price", target_order.price_open)), digits)
             new_sl = round(float(cmd.get("sl", target_order.sl)), digits) if float(cmd.get("sl", target_order.sl)) > 0 else 0.0
             new_tp = round(float(cmd.get("tp", target_order.tp)), digits) if float(cmd.get("tp", target_order.tp)) > 0 else 0.0
