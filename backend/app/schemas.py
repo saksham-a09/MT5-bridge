@@ -17,8 +17,11 @@ class AccountBulkCreate(BaseModel):
 
 class AccountBatchAction(BaseModel):
     logins: List[int] = Field(..., description="List of MT5 account logins to apply the action to")
-    action: str = Field(..., description="'start', 'stop', 'restart', 'delete', or 'assign_node'")
+    action: str = Field(..., description="'start', 'stop', 'restart', 'delete', 'assign_node', 'close_positions', or 'cancel_orders'")
     target_node_id: Optional[str] = Field(default=None, description="Target node ID when action is 'assign_node'")
+
+class AccountCloseTradeRequest(BaseModel):
+    ticket: Optional[int] = Field(default=None, description="Specific ticket to close/cancel, or null for all")
 
 class AccountUpdate(BaseModel):
     password: Optional[str] = None

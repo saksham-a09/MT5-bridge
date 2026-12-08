@@ -287,6 +287,36 @@ export default function AccountsTable({
               <span>Restart</span>
             </button>
 
+            {/* Batch Close All Positions */}
+            <button
+              id="btn-batch-close-positions"
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => {
+                if (onBatchAction) onBatchAction(selectedLogins, 'close_positions');
+              }}
+              style={{ borderColor: 'rgba(244, 63, 94, 0.45)', color: '#fda4af', fontSize: '0.78rem', padding: '5px 12px' }}
+              title="Close all open positions on selected terminals"
+            >
+              <XSquare size={12} />
+              <span>Close Positions</span>
+            </button>
+
+            {/* Batch Cancel All Pending Orders */}
+            <button
+              id="btn-batch-cancel-orders"
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => {
+                if (onBatchAction) onBatchAction(selectedLogins, 'cancel_orders');
+              }}
+              style={{ borderColor: 'rgba(245, 158, 11, 0.45)', color: '#fcd34d', fontSize: '0.78rem', padding: '5px 12px' }}
+              title="Cancel all pending orders on selected terminals"
+            >
+              <XSquare size={12} />
+              <span>Cancel Orders</span>
+            </button>
+
             {/* Move to Node */}
             {nodes && nodes.length > 0 && (
               <select
@@ -526,7 +556,7 @@ export default function AccountsTable({
                     <td style={{ padding: '14px 16px' }}>
                       <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
                         <button
-                          onClick={() => onSelectAccount(acc)}
+                          onClick={() => onSelectAccount(acc, 'positions')}
                           style={{
                             background: (acc.open_positions_count || 0) > 0 ? 'rgba(99, 102, 241, 0.15)' : 'rgba(255, 255, 255, 0.04)',
                             border: (acc.open_positions_count || 0) > 0 ? '1px solid rgba(99, 102, 241, 0.35)' : '1px solid var(--border-subtle)',
@@ -548,7 +578,7 @@ export default function AccountsTable({
 
                         {(acc.pending_orders_count || 0) > 0 && (
                           <button
-                            onClick={() => onSelectAccount(acc)}
+                            onClick={() => onSelectAccount(acc, 'pending')}
                             style={{
                               background: 'rgba(245, 158, 11, 0.15)',
                               border: '1px solid rgba(245, 158, 11, 0.35)',

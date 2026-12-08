@@ -1,10 +1,11 @@
 import csv
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Body
 from typing import Optional, List, Dict, Any
-from .schemas import AccountCreate, AccountUpdate, AccountBulkCreate, AccountBatchAction
+from .schemas import AccountCreate, AccountUpdate, AccountBulkCreate, AccountBatchAction, AccountCloseTradeRequest
 from .db import (
     get_all_accounts, get_account_by_login, create_account, create_accounts_bulk,
-    update_account, delete_account, set_account_status, batch_account_action, add_log
+    update_account, delete_account, set_account_status, batch_account_action,
+    enqueue_node_command, add_log
 )
 
 router = APIRouter(prefix="/api/accounts", tags=["Accounts"])
@@ -151,9 +152,39 @@ def add_accounts_bulk(payload: AccountBulkCreate):
 def perform_batch_action(payload: AccountBatchAction):
     if not payload.logins:
         raise HTTPException(status_code=400, detail="No accounts specified.")
-    valid_actions = ["start", "stop", "restart", "delete", "assign_node"]
+    valid_actions = ["start", "stop", "restart", "delete", "assign_node", "close_positions", "cancel_orders"]
     if payload.action not in valid_actions:
         raise HTTPException(status_code=400, detail=f"Invalid action. Supported: {valid_actions}")
+
+    if payload.action in ("close_positions", "cancel_orders"):
+        cmd_action = "CLOSE_ALL_POSITIONS" if payload.action == "close_positions" else "CANCEL_ALL_ORDERS"
+        enqueued = []
+        skipped = []
+        for raw_login in payload.logins:
+            login = int(raw_login)
+            acc = get_account_by_login(login)
+            if not acc or acc.get("status") != "active" or not acc.get("assigned_node_id"):
+                skipped.append(login)
+                continue
+            cmd_id = enqueue_node_command(
+                acc["assigned_node_id"],
+                login,
+                cmd_action,
+                {"slave_login": login, "manual": True}
+            )
+            enqueued.append({"login": login, "command_id": cmd_id})
+        add_log(
+            f"Batch action '{payload.action}' queued for {len(enqueued)} account(s) (skipped {len(skipped)}).",
+            source="API"
+        )
+        return {
+            "success": True,
+            "action": payload.action,
+            "affected": len(enqueued),
+            "skipped": skipped,
+            "commands": enqueued,
+            "message": f"Queued '{payload.action}' on {len(enqueued)} terminal(s)."
+        }
 
     res = batch_account_action(payload.logins, payload.action, payload.target_node_id)
     return {
@@ -239,3 +270,54 @@ def restart_account(login: int):
         "message": f"Restart command sent for Account {login}.",
         "account": updated
     }
+
+
+def _require_dispatchable_account(login: int) -> Dict[str, Any]:
+    acc = get_account_by_login(login)
+    if not acc:
+        raise HTTPException(status_code=404, detail="Account not found")
+    if acc.get("status") != "active":
+        raise HTTPException(status_code=400, detail=f"Account {login} is stopped.")
+    if not acc.get("assigned_node_id"):
+        raise HTTPException(status_code=400, detail=f"Account {login} is not assigned to a worker node yet.")
+    return acc
+
+
+@router.post("/{login}/positions/close")
+def close_account_positions(login: int, payload: Optional[AccountCloseTradeRequest] = Body(default=None)):
+    acc = _require_dispatchable_account(login)
+    ticket = payload.ticket if payload else None
+    node_id = acc["assigned_node_id"]
+
+    if ticket is not None:
+        cmd_id = enqueue_node_command(
+            node_id, login, "CLOSE", {"slave_login": login, "slave_ticket": int(ticket), "manual": True}
+        )
+        add_log(f"Manual close queued for Account {login} Position #{ticket} (cmd {cmd_id}).", source="API")
+        return {"success": True, "command_id": cmd_id, "message": f"Close command queued for Position #{ticket}."}
+
+    cmd_id = enqueue_node_command(
+        node_id, login, "CLOSE_ALL_POSITIONS", {"slave_login": login, "manual": True}
+    )
+    add_log(f"Manual close-all positions queued for Account {login} (cmd {cmd_id}).", source="API")
+    return {"success": True, "command_id": cmd_id, "message": f"Close-all positions command queued for Account {login}."}
+
+
+@router.post("/{login}/orders/cancel")
+def cancel_account_orders(login: int, payload: Optional[AccountCloseTradeRequest] = Body(default=None)):
+    acc = _require_dispatchable_account(login)
+    ticket = payload.ticket if payload else None
+    node_id = acc["assigned_node_id"]
+
+    if ticket is not None:
+        cmd_id = enqueue_node_command(
+            node_id, login, "CANCEL_PENDING", {"slave_login": login, "slave_ticket": int(ticket), "manual": True}
+        )
+        add_log(f"Manual cancel queued for Account {login} Order #{ticket} (cmd {cmd_id}).", source="API")
+        return {"success": True, "command_id": cmd_id, "message": f"Cancel command queued for Order #{ticket}."}
+
+    cmd_id = enqueue_node_command(
+        node_id, login, "CANCEL_ALL_ORDERS", {"slave_login": login, "manual": True}
+    )
+    add_log(f"Manual cancel-all orders queued for Account {login} (cmd {cmd_id}).", source="API")
+    return {"success": True, "command_id": cmd_id, "message": f"Cancel-all orders command queued for Account {login}."}

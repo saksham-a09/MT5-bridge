@@ -16,7 +16,7 @@ import {
   createAccount, registerNode, deleteNode, createDashboardWebSocket,
   fetchCopyGroups, createCopyGroup, updateCopyGroup, deleteCopyGroup,
   addSlaveToGroup, removeSlaveFromGroup, fetchCopiedTrades, triggerCopierSync,
-  batchAccountAction
+  batchAccountAction, closeAccountPosition, cancelAccountOrder
 } from './services/api';
 
 export default function App() {
@@ -36,6 +36,7 @@ export default function App() {
 
   // Modal states
   const [selectedAccount, setSelectedAccount] = useState(null);
+  const [selectedAccountTab, setSelectedAccountTab] = useState('positions');
   const [showAddAccountModal, setShowAddAccountModal] = useState(false);
   const [showBulkAddModal, setShowBulkAddModal] = useState(false);
   const [showAddNodeModal, setShowAddNodeModal] = useState(false);
@@ -128,6 +129,14 @@ export default function App() {
       if (!confirm(`Are you sure you want to delete ${logins.length} selected account(s)?`)) {
         return;
       }
+    } else if (action === 'close_positions') {
+      if (!confirm(`Close ALL open positions across ${logins.length} selected terminal(s)?`)) {
+        return;
+      }
+    } else if (action === 'cancel_orders') {
+      if (!confirm(`Cancel ALL pending orders across ${logins.length} selected terminal(s)?`)) {
+        return;
+      }
     }
     try {
       const res = await batchAccountAction(logins, action, target_node_id);
@@ -136,6 +145,18 @@ export default function App() {
     } catch (err) {
       alert(`Batch ${action} error: ${err.message}`);
     }
+  };
+
+  const handleClosePosition = async (login, ticket = null) => {
+    const res = await closeAccountPosition(login, ticket);
+    setTimeout(loadData, 400);
+    return res;
+  };
+
+  const handleCancelOrder = async (login, ticket = null) => {
+    const res = await cancelAccountOrder(login, ticket);
+    setTimeout(loadData, 400);
+    return res;
   };
 
   const handleSaveAccount = async (formData) => {
@@ -276,7 +297,10 @@ export default function App() {
               onStop={handleStop}
               onRestart={handleRestart}
               onDelete={handleDeleteAccount}
-              onSelectAccount={(acc) => setSelectedAccount(acc)}
+              onSelectAccount={(acc, tab = 'positions') => {
+                setSelectedAccountTab(tab);
+                setSelectedAccount(acc);
+              }}
               onBulkImport={() => setShowBulkAddModal(true)}
               onBatchAction={handleBatchAction}
               nodes={nodes}
@@ -288,9 +312,12 @@ export default function App() {
       {/* Modals & Drawers */}
       {selectedAccount && (
         <AccountDetailModal
-          account={selectedAccount}
+          account={accounts.find(a => a.login === selectedAccount.login) || selectedAccount}
+          initialTab={selectedAccountTab}
           onClose={() => setSelectedAccount(null)}
           onRefresh={loadData}
+          onClosePosition={handleClosePosition}
+          onCancelOrder={handleCancelOrder}
         />
       )}
 

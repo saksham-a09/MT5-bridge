@@ -1769,14 +1769,16 @@ class MT5Worker:
                     "status": "success",
                     "action": "CLOSE",
                     "data": {
+                        "slave_login": self.login_id,
                         "master_ticket": master_ticket,
                         "slave_ticket": slave_ticket,
                         "profit": 0.0
                     }
                 }
 
+            close_comment = f"Close C:{master_ticket}" if master_ticket else "Manual Close"
             res, err_msg = self._close_position_volume(
-                target_pos, target_pos.volume, f"Close C:{master_ticket}", cmd.get("deviation", 20)
+                target_pos, target_pos.volume, close_comment, cmd.get("deviation", 20)
             )
             if not err_msg:
                 exec_ms = int((time.time() - start_time) * 1000)
@@ -1785,6 +1787,7 @@ class MT5Worker:
                     "status": "success",
                     "action": "CLOSE",
                     "data": {
+                        "slave_login": self.login_id,
                         "master_ticket": master_ticket,
                         "slave_ticket": target_pos.ticket,
                         "profit": target_pos.profit,
@@ -2104,6 +2107,7 @@ class MT5Worker:
                     "status": "success",
                     "action": "CANCEL_PENDING",
                     "data": {
+                        "slave_login": self.login_id,
                         "master_ticket": master_ticket,
                         "slave_ticket": slave_ticket
                     }
@@ -2121,6 +2125,7 @@ class MT5Worker:
                     "status": "success",
                     "action": "CANCEL_PENDING",
                     "data": {
+                        "slave_login": self.login_id,
                         "master_ticket": master_ticket,
                         "slave_ticket": target_order.ticket,
                         "execution_ms": exec_ms
@@ -2129,6 +2134,74 @@ class MT5Worker:
             else:
                 err_msg = f"Cancel pending failed: retcode={getattr(res, 'retcode', 'N/A')}, comment={getattr(res, 'comment', 'N/A')}"
                 return {"status": "failed", "action": "CANCEL_PENDING", "error": err_msg}
+
+        # 7. CLOSE ALL OPEN POSITIONS ON TERMINAL
+        elif action == "CLOSE_ALL_POSITIONS":
+            open_positions = mt5.positions_get() or ()
+            closed_tickets = []
+            errors = []
+            total_profit = 0.0
+            for pos in open_positions:
+                _, err_msg = self._close_position_volume(
+                    pos, pos.volume, "Manual Close All", cmd.get("deviation", 20)
+                )
+                if not err_msg:
+                    closed_tickets.append(pos.ticket)
+                    total_profit += float(getattr(pos, "profit", 0.0) or 0.0)
+                else:
+                    errors.append(f"#{pos.ticket}: {err_msg}")
+            exec_ms = int((time.time() - start_time) * 1000)
+            self.logger.info(
+                f"CLOSE_ALL_POSITIONS completed: closed={len(closed_tickets)}, failed={len(errors)} in {exec_ms}ms"
+            )
+            status_val = "failed" if (errors and not closed_tickets) else "success"
+            return {
+                "status": status_val,
+                "action": "CLOSE_ALL_POSITIONS",
+                "error": "; ".join(errors) if errors else "",
+                "data": {
+                    "slave_login": self.login_id,
+                    "closed_count": len(closed_tickets),
+                    "failed_count": len(errors),
+                    "closed_tickets": closed_tickets,
+                    "profit": round(total_profit, 2),
+                    "execution_ms": exec_ms
+                }
+            }
+
+        # 8. CANCEL ALL PENDING ORDERS ON TERMINAL
+        elif action == "CANCEL_ALL_ORDERS":
+            all_orders = mt5.orders_get() or ()
+            pending_orders = [o for o in all_orders if getattr(o, "type", None) not in (0, 1)]
+            cancelled_tickets = []
+            errors = []
+            for ord_obj in pending_orders:
+                cancel_request = {
+                    "action": getattr(mt5, "TRADE_ACTION_REMOVE", 8),
+                    "order": ord_obj.ticket
+                }
+                res = mt5.order_send(cancel_request)
+                if res and res.retcode == mt5.TRADE_RETCODE_DONE:
+                    cancelled_tickets.append(ord_obj.ticket)
+                else:
+                    errors.append(f"#{ord_obj.ticket}: retcode={getattr(res, 'retcode', 'N/A')}")
+            exec_ms = int((time.time() - start_time) * 1000)
+            self.logger.info(
+                f"CANCEL_ALL_ORDERS completed: cancelled={len(cancelled_tickets)}, failed={len(errors)} in {exec_ms}ms"
+            )
+            status_val = "failed" if (errors and not cancelled_tickets) else "success"
+            return {
+                "status": status_val,
+                "action": "CANCEL_ALL_ORDERS",
+                "error": "; ".join(errors) if errors else "",
+                "data": {
+                    "slave_login": self.login_id,
+                    "cancelled_count": len(cancelled_tickets),
+                    "failed_count": len(errors),
+                    "cancelled_tickets": cancelled_tickets,
+                    "execution_ms": exec_ms
+                }
+            }
 
         return {"status": "failed", "error": f"Unknown action: {action}"}
 
@@ -2146,8 +2219,10 @@ class MT5Worker:
                 "MODIFY_PENDING": 1,
                 "PARTIAL_CLOSE": 1,
                 "CLOSE": 2,
+                "CLOSE_ALL_POSITIONS": 2,
                 "CANCEL_PENDING": 2,
                 "DELETE_PENDING": 2,
+                "CANCEL_ALL_ORDERS": 2,
             }
             queued_items = []
             for fname in os.listdir(self.cmd_dir):

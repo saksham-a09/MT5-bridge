@@ -82,6 +82,28 @@ export async function restartAccount(login) {
   return res.json();
 }
 
+export async function closeAccountPosition(login, ticket = null) {
+  const res = await fetch(`${API_BASE}/accounts/${login}/positions/close`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ticket })
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.detail || data.message || 'Failed to queue close command');
+  return data;
+}
+
+export async function cancelAccountOrder(login, ticket = null) {
+  const res = await fetch(`${API_BASE}/accounts/${login}/orders/cancel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ticket })
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.detail || data.message || 'Failed to queue cancel command');
+  return data;
+}
+
 export async function fetchNodes() {
   const res = await fetch(`${API_BASE}/nodes`);
   return res.json();

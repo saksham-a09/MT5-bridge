@@ -865,44 +865,73 @@ class TradeCopierEngine:
 
         elif action == "CLOSE":
             if status == "success":
-                now_iso = datetime.now(timezone.utc).isoformat()
                 slave_profit = float(data.get("profit", 0.0))
-                master_profit = float(payload.get("master_profit", 0.0))
-                close_update_fields = {
-                    "status": "closed",
-                    "closed_at": now_iso,
-                    "slave_profit": slave_profit
-                }
-                if master_profit != 0.0:
-                    close_update_fields["master_profit"] = master_profit
+                if master_ticket:
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    master_profit = float(payload.get("master_profit", 0.0))
+                    close_update_fields = {
+                        "status": "closed",
+                        "closed_at": now_iso,
+                        "slave_profit": slave_profit
+                    }
+                    if master_profit != 0.0:
+                        close_update_fields["master_profit"] = master_profit
 
-                update_copied_trade(
-                    master_ticket=master_ticket,
-                    slave_login=slave_login,
-                    **close_update_fields
-                )
-                # Remove mapping
-                self.ticket_mappings.pop((master_ticket, slave_login), None)
-                self.pending_ticket_mappings.pop((master_ticket, slave_login), None)
-                add_log(f"Closed trade #{slave_ticket} on Slave {slave_login} (Master #{master_ticket}, Profit: ${slave_profit:.2f}).", source="COPIER")
+                    update_copied_trade(
+                        master_ticket=master_ticket,
+                        slave_login=slave_login,
+                        **close_update_fields
+                    )
+                    self.ticket_mappings.pop((master_ticket, slave_login), None)
+                    self.pending_ticket_mappings.pop((master_ticket, slave_login), None)
+                    add_log(f"Closed trade #{slave_ticket} on Slave {slave_login} (Master #{master_ticket}, Profit: ${slave_profit:.2f}).", source="COPIER")
+                else:
+                    add_log(f"Manually closed position #{slave_ticket} on Account {slave_login} (Profit: ${slave_profit:.2f}).", source="API")
             else:
                 err_msg = payload.get("error", "Unknown error")
-                add_log(f"Close failed on Slave {slave_login} (Master #{master_ticket}): {err_msg}. Will retry.", level="WARNING", source="COPIER")
+                if master_ticket:
+                    add_log(f"Close failed on Slave {slave_login} (Master #{master_ticket}): {err_msg}. Will retry.", level="WARNING", source="COPIER")
+                else:
+                    add_log(f"Manual close failed on Account {slave_login} (Ticket #{slave_ticket}): {err_msg}.", level="WARNING", source="API")
 
         elif action in ("CANCEL_PENDING", "DELETE_PENDING"):
             if status == "success":
-                now_iso = datetime.now(timezone.utc).isoformat()
-                update_copied_trade(
-                    master_ticket=master_ticket,
-                    slave_login=slave_login,
-                    status="cancelled",
-                    closed_at=now_iso
-                )
-                self.pending_ticket_mappings.pop((master_ticket, slave_login), None)
-                self.ticket_mappings.pop((master_ticket, slave_login), None)
-                add_log(f"Cancelled pending order on Slave {slave_login} (Master #{master_ticket}).", source="COPIER")
+                if master_ticket:
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    update_copied_trade(
+                        master_ticket=master_ticket,
+                        slave_login=slave_login,
+                        status="cancelled",
+                        closed_at=now_iso
+                    )
+                    self.pending_ticket_mappings.pop((master_ticket, slave_login), None)
+                    self.ticket_mappings.pop((master_ticket, slave_login), None)
+                    add_log(f"Cancelled pending order on Slave {slave_login} (Master #{master_ticket}).", source="COPIER")
+                else:
+                    add_log(f"Manually cancelled pending order #{slave_ticket} on Account {slave_login}.", source="API")
             else:
                 err_msg = payload.get("error", "Unknown error")
-                add_log(f"Cancel pending failed on Slave {slave_login} (Master #{master_ticket}): {err_msg}. Will retry.", level="WARNING", source="COPIER")
+                if master_ticket:
+                    add_log(f"Cancel pending failed on Slave {slave_login} (Master #{master_ticket}): {err_msg}. Will retry.", level="WARNING", source="COPIER")
+                else:
+                    add_log(f"Manual cancel order failed on Account {slave_login} (Ticket #{slave_ticket}): {err_msg}.", level="WARNING", source="API")
+
+        elif action == "CLOSE_ALL_POSITIONS":
+            closed_cnt = int(data.get("closed_count", 0))
+            failed_cnt = int(data.get("failed_count", 0))
+            if status == "success":
+                add_log(f"Closed {closed_cnt} position(s) on Account {slave_login} (failed: {failed_cnt}).", source="API")
+            else:
+                err_msg = payload.get("error", "Unknown error")
+                add_log(f"Close-all positions failed on Account {slave_login}: {err_msg}.", level="WARNING", source="API")
+
+        elif action == "CANCEL_ALL_ORDERS":
+            cancelled_cnt = int(data.get("cancelled_count", 0))
+            failed_cnt = int(data.get("failed_count", 0))
+            if status == "success":
+                add_log(f"Cancelled {cancelled_cnt} pending order(s) on Account {slave_login} (failed: {failed_cnt}).", source="API")
+            else:
+                err_msg = payload.get("error", "Unknown error")
+                add_log(f"Cancel-all orders failed on Account {slave_login}: {err_msg}.", level="WARNING", source="API")
 
 copier_engine = TradeCopierEngine()
