@@ -1157,7 +1157,7 @@ def get_pending_node_commands(node_id: str) -> List[Dict[str, Any]]:
         cursor = conn.execute("""
         SELECT * FROM copy_node_commands
         WHERE node_id = ? AND status = 'pending'
-        ORDER BY created_at ASC
+        ORDER BY created_at ASC, rowid ASC
         """, (node_id,))
         rows = cursor.fetchall()
         result = []

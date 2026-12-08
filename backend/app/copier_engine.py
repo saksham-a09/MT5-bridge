@@ -90,7 +90,7 @@ class TradeCopierEngine:
             return
 
         master_acc = get_account_by_login(master_login)
-        if not master_acc:
+        if not master_acc or not master_acc.get("is_connected"):
             return
 
         master_positions = master_acc.get("open_positions", [])
@@ -123,6 +123,28 @@ class TradeCopierEngine:
                 if slave_has_it:
                     self._dispatch_close(group_id, master_login, s_login, m_ticket, tr)
                 else:
+                    # Wait at least 15s after open before assuming stale slave telemetry means the trade is gone
+                    opened_at_str = tr.get("opened_at")
+                    age_sec = 999.0
+                    if opened_at_str:
+                        try:
+                            opened_dt = datetime.fromisoformat(str(opened_at_str).replace("Z", "+00:00"))
+                            if opened_dt.tzinfo is None:
+                                opened_dt = opened_dt.replace(tzinfo=timezone.utc)
+                            age_sec = (datetime.now(timezone.utc) - opened_dt).total_seconds()
+                        except Exception:
+                            pass
+
+                    slave_confirmed_deal = False
+                    if slave_acc and s_ticket:
+                        for d in slave_acc.get("deals_history", []):
+                            if d.get("ticket") == s_ticket or str(m_ticket) in str(d.get("comment", "")):
+                                slave_confirmed_deal = True
+                                break
+
+                    if age_sec < 15.0 and not slave_confirmed_deal:
+                        continue
+
                     now_iso = datetime.now(timezone.utc).isoformat()
                     s_profit = tr.get("slave_profit", 0.0)
                     m_profit = tr.get("master_profit", 0.0)
@@ -172,6 +194,11 @@ class TradeCopierEngine:
                     is_in_positions = any(int(p.get("ticket", 0)) == existing_slave_ticket for p in slave_positions)
                     if is_in_positions:
                         update_copied_trade(master_ticket=m_ticket, slave_login=slave_login, status="open")
+                        self._check_and_dispatch_partial_close(
+                            group_id, master_login, slave_login, m_ticket,
+                            existing_slave_ticket, m_pos, prev_master_pos_map.get(m_ticket),
+                            slave_positions, grp, s, master_acc, slave_acc
+                        )
                         if copy_sl_tp:
                             self._check_and_dispatch_modify(
                                 group_id, master_login, slave_login, m_ticket,
@@ -437,6 +464,81 @@ class TradeCopierEngine:
                 f"Enqueued MODIFY_SLTP for Slave {slave_login} Ticket #{slave_ticket} (SL: {m_sl}, TP: {m_tp})"
             )
 
+    def _check_and_dispatch_partial_close(
+        self,
+        group_id: int,
+        master_login: int,
+        slave_login: int,
+        master_ticket: int,
+        slave_ticket: int,
+        m_pos: Dict[str, Any],
+        prev_m_pos: Optional[Dict[str, Any]],
+        slave_positions: List[Dict[str, Any]],
+        group_cfg: Dict[str, Any],
+        slave_cfg: Dict[str, Any],
+        master_acc: Dict[str, Any],
+        slave_acc: Dict[str, Any]
+    ):
+        sp = next((p for p in slave_positions if int(p.get("ticket", 0)) == slave_ticket), None)
+        if not sp:
+            return
+
+        curr_m_vol = float(m_pos.get("volume", 0.0) or 0.0)
+        curr_s_vol = float(sp.get("volume", 0.0) or 0.0)
+        if curr_m_vol <= 0 or curr_s_vol <= 0:
+            return
+
+        db_rec = get_active_copied_trade(master_ticket, slave_login)
+        orig_m_vol = float(db_rec.get("master_volume", 0.0) or 0.0) if db_rec else 0.0
+        orig_s_vol = float(db_rec.get("slave_volume", 0.0) or 0.0) if db_rec else 0.0
+
+        if orig_m_vol > 0 and orig_s_vol > 0:
+            if curr_m_vol >= orig_m_vol - 1e-6:
+                return
+            target_s_vol = round(orig_s_vol * (curr_m_vol / orig_m_vol), 2)
+        elif prev_m_pos:
+            prev_m_vol = float(prev_m_pos.get("volume", 0.0) or 0.0)
+            if curr_m_vol >= prev_m_vol - 1e-6:
+                return
+            target_s_vol = self.calculate_slave_volume(curr_m_vol, group_cfg, slave_cfg, master_acc, slave_acc)
+        else:
+            return
+
+        close_vol = round(curr_s_vol - target_s_vol, 2)
+        if close_vol < 0.01:
+            return
+
+        node_id = slave_acc.get("assigned_node_id")
+        if not node_id:
+            return
+
+        if target_s_vol < 0.01:
+            self._dispatch_close(group_id, master_login, slave_login, master_ticket, m_pos)
+            return
+
+        key = ("PARTIAL_CLOSE", master_ticket, slave_login)
+        now_ts = time.time()
+        if key in self.action_timestamps and (now_ts - self.action_timestamps[key]) < 3:
+            return
+
+        cmd_payload = {
+            "group_id": group_id,
+            "master_login": master_login,
+            "slave_login": slave_login,
+            "master_ticket": master_ticket,
+            "slave_ticket": slave_ticket,
+            "symbol": sp.get("symbol", m_pos.get("symbol", "")),
+            "close_volume": close_vol,
+            "target_remaining_volume": target_s_vol,
+            "comment": f"PClose C:{master_ticket}"
+        }
+        self.action_timestamps[key] = now_ts
+        cmd_id = enqueue_node_command(node_id, slave_login, "PARTIAL_CLOSE", cmd_payload)
+        logger.info(
+            f"Enqueued PARTIAL_CLOSE {cmd_id} for Slave {slave_login} Ticket #{slave_ticket} "
+            f"(Close {close_vol}L, Target remaining {target_s_vol}L)"
+        )
+
     def _dispatch_close(
         self,
         group_id: int,
@@ -663,6 +765,9 @@ class TradeCopierEngine:
 
         if action == "OPEN":
             if status == "success":
+                if data.get("skipped"):
+                    add_log(f"Skipped late OPEN for Master #{master_ticket} on Slave {slave_login} (Master already closed).", source="COPIER")
+                    return
                 symbol = data.get("symbol", "")
                 order_type = data.get("order_type", "")
                 master_vol = float(data.get("master_volume", 0.0))
@@ -694,6 +799,15 @@ class TradeCopierEngine:
                         execution_ms=exec_ms
                     )
                     add_log(f"Trade #{master_ticket} copied to Slave {slave_login} Ticket #{slave_ticket} ({symbol} {order_type} {slave_vol}L in {exec_ms}ms).", source="COPIER")
+
+                    # If master closed while OPEN was in-flight, close the newly opened slave position immediately
+                    if master_login in self.master_positions_cache and int(master_ticket) not in self.master_positions_cache[master_login]:
+                        master_acc_now = get_account_by_login(master_login)
+                        if master_acc_now and master_acc_now.get("is_connected"):
+                            self._dispatch_close(
+                                group_id, master_login, slave_login, int(master_ticket),
+                                {"symbol": symbol, "type": order_type, "volume": master_vol}
+                            )
             else:
                 err_msg = payload.get("error", "Unknown error")
                 add_log(f"Copy trade #{master_ticket} failed on Slave {slave_login}: {err_msg}", level="WARNING", source="COPIER")
@@ -737,40 +851,58 @@ class TradeCopierEngine:
                 err_msg = payload.get("error", "Unknown error")
                 add_log(f"Copy pending order #{master_ticket} failed on Slave {slave_login}: {err_msg}", level="WARNING", source="COPIER")
 
-        elif action == "CLOSE":
-            now_iso = datetime.now(timezone.utc).isoformat()
-            slave_profit = float(data.get("profit", 0.0))
-            master_profit = float(payload.get("master_profit", 0.0))
-            close_update_fields = {
-                "status": "closed",
-                "closed_at": now_iso,
-                "slave_profit": slave_profit
-            }
-            if master_profit != 0.0:
-                close_update_fields["master_profit"] = master_profit
-
-            update_copied_trade(
-                master_ticket=master_ticket,
-                slave_login=slave_login,
-                **close_update_fields
-            )
-            # Remove mapping
-            self.ticket_mappings.pop((master_ticket, slave_login), None)
-            self.pending_ticket_mappings.pop((master_ticket, slave_login), None)
+        elif action == "PARTIAL_CLOSE":
             if status == "success":
+                closed_vol = float(data.get("closed_volume", 0.0))
+                rem_vol = float(data.get("remaining_volume", 0.0))
+                add_log(
+                    f"Partial close on Slave {slave_login} Ticket #{slave_ticket} (Master #{master_ticket}: closed {closed_vol}L, remaining {rem_vol}L).",
+                    source="COPIER"
+                )
+            else:
+                err_msg = payload.get("error", "Unknown error")
+                add_log(f"Partial close failed on Slave {slave_login} (Master #{master_ticket}): {err_msg}", level="WARNING", source="COPIER")
+
+        elif action == "CLOSE":
+            if status == "success":
+                now_iso = datetime.now(timezone.utc).isoformat()
+                slave_profit = float(data.get("profit", 0.0))
+                master_profit = float(payload.get("master_profit", 0.0))
+                close_update_fields = {
+                    "status": "closed",
+                    "closed_at": now_iso,
+                    "slave_profit": slave_profit
+                }
+                if master_profit != 0.0:
+                    close_update_fields["master_profit"] = master_profit
+
+                update_copied_trade(
+                    master_ticket=master_ticket,
+                    slave_login=slave_login,
+                    **close_update_fields
+                )
+                # Remove mapping
+                self.ticket_mappings.pop((master_ticket, slave_login), None)
+                self.pending_ticket_mappings.pop((master_ticket, slave_login), None)
                 add_log(f"Closed trade #{slave_ticket} on Slave {slave_login} (Master #{master_ticket}, Profit: ${slave_profit:.2f}).", source="COPIER")
+            else:
+                err_msg = payload.get("error", "Unknown error")
+                add_log(f"Close failed on Slave {slave_login} (Master #{master_ticket}): {err_msg}. Will retry.", level="WARNING", source="COPIER")
 
         elif action in ("CANCEL_PENDING", "DELETE_PENDING"):
-            now_iso = datetime.now(timezone.utc).isoformat()
-            update_copied_trade(
-                master_ticket=master_ticket,
-                slave_login=slave_login,
-                status="cancelled",
-                closed_at=now_iso
-            )
-            self.pending_ticket_mappings.pop((master_ticket, slave_login), None)
-            self.ticket_mappings.pop((master_ticket, slave_login), None)
             if status == "success":
+                now_iso = datetime.now(timezone.utc).isoformat()
+                update_copied_trade(
+                    master_ticket=master_ticket,
+                    slave_login=slave_login,
+                    status="cancelled",
+                    closed_at=now_iso
+                )
+                self.pending_ticket_mappings.pop((master_ticket, slave_login), None)
+                self.ticket_mappings.pop((master_ticket, slave_login), None)
                 add_log(f"Cancelled pending order on Slave {slave_login} (Master #{master_ticket}).", source="COPIER")
+            else:
+                err_msg = payload.get("error", "Unknown error")
+                add_log(f"Cancel pending failed on Slave {slave_login} (Master #{master_ticket}): {err_msg}. Will retry.", level="WARNING", source="COPIER")
 
 copier_engine = TradeCopierEngine()

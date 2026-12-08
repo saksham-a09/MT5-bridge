@@ -461,6 +461,7 @@ class MT5Worker:
         self._resolved_symbol_cache = {}
         self._symbol_index = {}
         self._symbol_index_ts = 0.0
+        self._recently_closed_master_tickets = {}
 
         log_file = os.path.join(self.clone_dir, f"worker_{self.login_id}.log")
         
@@ -1128,9 +1129,16 @@ class MT5Worker:
                     if not trade_allowed:
                         data["error_message"] = "AutoTrading disabled in MT5 (click Algo Trading or Ctrl+E)"
 
-                    # Open positions
+                    # Open positions & pending orders (None = IPC/API error, distinct from empty tuple ())
                     positions = mt5.positions_get()
-                    if positions:
+                    orders = mt5.orders_get()
+                    if positions is None or orders is None:
+                        data["is_connected"] = False
+                        data["error_message"] = force_error or "Transient MT5 API read returned None"
+                        if self.last_telemetry_data:
+                            data["open_positions"] = self.last_telemetry_data.get("open_positions", [])
+                            data["pending_orders"] = self.last_telemetry_data.get("pending_orders", [])
+                    else:
                         pos_list = []
                         for p in positions:
                             pos_list.append({
@@ -1149,10 +1157,8 @@ class MT5Worker:
                             })
                         data["open_positions"] = pos_list
 
-                    # Pending orders (Limits & Stops only, exclude transient market orders BUY=0, SELL=1)
-                    orders = mt5.orders_get()
-                    orders_list = []
-                    if orders:
+                        # Pending orders (Limits & Stops only, exclude transient market orders BUY=0, SELL=1)
+                        orders_list = []
                         for o in orders:
                             if getattr(o, "type", None) in (0, 1):
                                 continue  # Exclude transient market orders (BUY=0, SELL=1)
@@ -1170,7 +1176,7 @@ class MT5Worker:
                                 "comment": o.comment,
                                 "time": datetime.datetime.fromtimestamp(o.time_setup, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if getattr(o, "time_setup", 0) else ""
                             })
-                    data["pending_orders"] = orders_list
+                        data["pending_orders"] = orders_list
 
                     # Recent history deals (last 5) & today's closed PnL - cached every 15s to conserve CPU
                     now_ts = time.time()
@@ -1269,7 +1275,7 @@ class MT5Worker:
         except Exception:
             return
 
-        if positions is None and orders is None:
+        if positions is None or orders is None:
             return
 
         pos_sig = tuple(sorted(
@@ -1358,6 +1364,14 @@ class MT5Worker:
             "error_message": ""
         }
         payload["login"] = self.login_id
+        if mt5:
+            try:
+                t_info = mt5.terminal_info()
+                if t_info is not None:
+                    payload["is_connected"] = bool(t_info.connected)
+                    payload["trade_allowed"] = bool(getattr(t_info, "trade_allowed", False))
+            except Exception:
+                pass
         payload["open_positions"] = pos_list
         payload["pending_orders"] = orders_list
         payload["daily_closed_pnl"] = getattr(self, "cached_daily_closed_pnl", 0.0)
@@ -1513,8 +1527,50 @@ class MT5Worker:
                     break
         return symbol_info, tick
 
+    def _close_position_volume(self, target_pos, close_vol, comment, deviation):
+        """Executes a full or partial position close with tick lookup and filling-mode fallback."""
+        pos_info, pos_tick = self._get_symbol_info_and_tick(target_pos.symbol)
+        if not pos_tick:
+            return None, f"No tick price available for {target_pos.symbol}"
+
+        close_type = mt5.ORDER_TYPE_SELL if target_pos.type == 0 else mt5.ORDER_TYPE_BUY
+        close_price = pos_tick.bid if target_pos.type == 0 else pos_tick.ask
+
+        close_deviation = int(deviation)
+        if "BTC" in target_pos.symbol.upper() or "ETH" in target_pos.symbol.upper() or (pos_tick.bid > 1000):
+            close_deviation = max(close_deviation, 300)
+
+        close_filling_modes = [mt5.ORDER_FILLING_IOC]
+        f_mode = getattr(pos_info, "filling_mode", 0) if pos_info else 0
+        if f_mode & 1:
+            close_filling_modes.append(mt5.ORDER_FILLING_FOK)
+        close_filling_modes.append(mt5.ORDER_FILLING_RETURN)
+        close_filling_modes = list(dict.fromkeys(close_filling_modes))
+
+        res = None
+        for f in close_filling_modes:
+            close_request = {
+                "action": mt5.TRADE_ACTION_DEAL,
+                "position": target_pos.ticket,
+                "symbol": target_pos.symbol,
+                "volume": close_vol,
+                "type": close_type,
+                "price": close_price,
+                "deviation": close_deviation,
+                "magic": target_pos.magic,
+                "comment": comment,
+                "type_time": mt5.ORDER_TIME_GTC,
+                "type_filling": f
+            }
+            res = mt5.order_send(close_request)
+            if res and res.retcode == mt5.TRADE_RETCODE_DONE:
+                return res, None
+            if res and res.retcode != getattr(mt5, "TRADE_RETCODE_INVALID_FILL", 10030):
+                break
+        return res, f"Close failed: retcode={getattr(res, 'retcode', 'N/A')}"
+
     def execute_trade_command(self, cmd_id, cmd):
-        """Executes a trade order (OPEN, CLOSE, MODIFY_SLTP, PENDING) with auto symbol resolution."""
+        """Executes a trade order (OPEN, CLOSE, PARTIAL_CLOSE, MODIFY_SLTP, PENDING) with auto symbol resolution."""
         if not mt5 or not self.check_connection():
             return {"status": "failed", "error": "MT5 terminal not connected"}
 
@@ -1535,6 +1591,23 @@ class MT5Worker:
         if action == "OPEN":
             master_ticket = cmd.get("master_ticket")
             if master_ticket:
+                closed_ts = self._recently_closed_master_tickets.get(int(master_ticket))
+                if closed_ts and (time.time() - closed_ts) < 60.0:
+                    self.logger.warning(
+                        f"Skipping late OPEN for Master #{master_ticket}: CLOSE was already received {time.time() - closed_ts:.2f}s ago."
+                    )
+                    return {
+                        "status": "success",
+                        "action": "OPEN",
+                        "data": {
+                            "group_id": cmd.get("group_id"),
+                            "master_login": cmd.get("master_login"),
+                            "slave_login": self.login_id,
+                            "master_ticket": master_ticket,
+                            "skipped": True
+                        }
+                    }
+
                 tag = f"C:{master_ticket}"
                 open_positions = mt5.positions_get() or ()
                 existing = next((p for p in open_positions if tag in p.comment), None)
@@ -1579,8 +1652,11 @@ class MT5Worker:
             step = symbol_info.volume_step or 0.01
             norm_vol = max(symbol_info.volume_min, min(symbol_info.volume_max, round(round(req_vol / step) * step, 2)))
 
-            sl = float(cmd.get("sl", 0.0))
-            tp = float(cmd.get("tp", 0.0))
+            digits = getattr(symbol_info, "digits", 5)
+            raw_sl = float(cmd.get("sl", 0.0) or 0.0)
+            raw_tp = float(cmd.get("tp", 0.0) or 0.0)
+            sl = round(raw_sl, digits) if raw_sl > 0 else 0.0
+            tp = round(raw_tp, digits) if raw_tp > 0 else 0.0
             deviation = int(cmd.get("deviation", 20))
             # Crypto and high-volatility symbols like BTCUSD need wider deviation to avoid requotes
             if "BTC" in symbol.upper() or "ETH" in symbol.upper() or "CRYPTO" in symbol.upper() or (tick.bid > 1000):
@@ -1682,6 +1758,12 @@ class MT5Worker:
                             "profit": 0.0
                         }
                     }
+                if master_ticket:
+                    now_ts = time.time()
+                    self._recently_closed_master_tickets = {
+                        k: v for k, v in self._recently_closed_master_tickets.items() if (now_ts - v) < 60.0
+                    }
+                    self._recently_closed_master_tickets[int(master_ticket)] = now_ts
                 self.logger.warning(f"Position for close not found (slave: {slave_ticket}, master: {master_ticket}). Already closed.")
                 return {
                     "status": "success",
@@ -1693,59 +1775,86 @@ class MT5Worker:
                     }
                 }
 
-            pos_info, pos_tick = self._get_symbol_info_and_tick(target_pos.symbol)
-            if not pos_tick:
-                return {"status": "failed", "action": "CLOSE", "error": f"No tick price available for {target_pos.symbol}"}
-
-            close_type = mt5.ORDER_TYPE_SELL if target_pos.type == 0 else mt5.ORDER_TYPE_BUY
-            close_price = pos_tick.bid if target_pos.type == 0 else pos_tick.ask
-
-            close_deviation = int(cmd.get("deviation", 20))
-            if "BTC" in target_pos.symbol.upper() or "ETH" in target_pos.symbol.upper() or (pos_tick.bid > 1000):
-                close_deviation = max(close_deviation, 300)
-
-            close_filling_modes = [mt5.ORDER_FILLING_IOC]
-            f_mode = getattr(pos_info, "filling_mode", 0) if pos_info else 0
-            if f_mode & 1:
-                close_filling_modes.append(mt5.ORDER_FILLING_FOK)
-            close_filling_modes.append(mt5.ORDER_FILLING_RETURN)
-            close_filling_modes = list(dict.fromkeys(close_filling_modes))
-
-            res = None
-            for f in close_filling_modes:
-                close_request = {
-                    "action": mt5.TRADE_ACTION_DEAL,
-                    "position": target_pos.ticket,
-                    "symbol": target_pos.symbol,
-                    "volume": target_pos.volume,
-                    "type": close_type,
-                    "price": close_price,
-                    "deviation": close_deviation,
-                    "magic": target_pos.magic,
-                    "comment": f"Close C:{master_ticket}",
-                    "type_time": mt5.ORDER_TIME_GTC,
-                    "type_filling": f
-                }
-
-                res = mt5.order_send(close_request)
-                if res and res.retcode == mt5.TRADE_RETCODE_DONE:
-                    exec_ms = int((time.time() - start_time) * 1000)
-                    self.logger.info(f"CLOSE SUCCESS Ticket #{target_pos.ticket} ({target_pos.symbol}) in {exec_ms}ms")
-                    return {
-                        "status": "success",
-                        "action": "CLOSE",
-                        "data": {
-                            "master_ticket": master_ticket,
-                            "slave_ticket": target_pos.ticket,
-                            "profit": target_pos.profit,
-                            "execution_ms": exec_ms
-                        }
+            res, err_msg = self._close_position_volume(
+                target_pos, target_pos.volume, f"Close C:{master_ticket}", cmd.get("deviation", 20)
+            )
+            if not err_msg:
+                exec_ms = int((time.time() - start_time) * 1000)
+                self.logger.info(f"CLOSE SUCCESS Ticket #{target_pos.ticket} ({target_pos.symbol}) in {exec_ms}ms")
+                return {
+                    "status": "success",
+                    "action": "CLOSE",
+                    "data": {
+                        "master_ticket": master_ticket,
+                        "slave_ticket": target_pos.ticket,
+                        "profit": target_pos.profit,
+                        "execution_ms": exec_ms
                     }
-                if res and res.retcode != getattr(mt5, "TRADE_RETCODE_INVALID_FILL", 10030):
-                    break
-
-            err_msg = f"Close failed: retcode={getattr(res, 'retcode', 'N/A')}"
+                }
             return {"status": "failed", "action": "CLOSE", "error": err_msg}
+
+        # 2B. PARTIAL CLOSE EXISTING POSITION
+        elif action == "PARTIAL_CLOSE":
+            slave_ticket = cmd.get("slave_ticket")
+            master_ticket = cmd.get("master_ticket")
+
+            target_pos = None
+            open_positions = mt5.positions_get() or ()
+            if slave_ticket:
+                target_pos = next((p for p in open_positions if p.ticket == int(slave_ticket)), None)
+            if not target_pos and master_ticket:
+                tag = f"C:{master_ticket}"
+                target_pos = next((p for p in open_positions if tag in p.comment), None)
+
+            if not target_pos:
+                return {"status": "failed", "action": "PARTIAL_CLOSE", "error": "Position not found for partial close"}
+
+            pos_info = mt5.symbol_info(target_pos.symbol)
+            step = (getattr(pos_info, "volume_step", 0.01) or 0.01) if pos_info else 0.01
+            vol_min = (getattr(pos_info, "volume_min", 0.01) or 0.01) if pos_info else 0.01
+            req_close_vol = float(cmd.get("close_volume", 0.0) or 0.0)
+            target_rem_vol = float(cmd.get("target_remaining_volume", 0.0) or 0.0)
+            step_close_vol = round(round(req_close_vol / step) * step, 2)
+            if step_close_vol < vol_min:
+                if target_rem_vol >= vol_min:
+                    return {
+                        "status": "failed",
+                        "action": "PARTIAL_CLOSE",
+                        "error": f"Partial close volume {req_close_vol} below broker minimum {vol_min}"
+                    }
+                close_vol = target_pos.volume
+            else:
+                close_vol = min(target_pos.volume, step_close_vol)
+                if target_pos.volume - close_vol < vol_min:
+                    if target_rem_vol >= vol_min and target_pos.volume - vol_min >= vol_min:
+                        close_vol = round(target_pos.volume - vol_min, 2)
+                    else:
+                        close_vol = target_pos.volume
+
+            res, err_msg = self._close_position_volume(
+                target_pos, close_vol, f"PClose C:{master_ticket}", cmd.get("deviation", 20)
+            )
+            if not err_msg:
+                exec_ms = int((time.time() - start_time) * 1000)
+                rem_vol = round(max(0.0, target_pos.volume - close_vol), 2)
+                self.logger.info(
+                    f"PARTIAL_CLOSE SUCCESS Ticket #{target_pos.ticket} ({target_pos.symbol}: closed {close_vol}L, remaining {rem_vol}L) in {exec_ms}ms"
+                )
+                return {
+                    "status": "success",
+                    "action": "PARTIAL_CLOSE",
+                    "data": {
+                        "group_id": cmd.get("group_id"),
+                        "master_login": cmd.get("master_login"),
+                        "slave_login": self.login_id,
+                        "master_ticket": master_ticket,
+                        "slave_ticket": target_pos.ticket,
+                        "closed_volume": close_vol,
+                        "remaining_volume": rem_vol,
+                        "execution_ms": exec_ms
+                    }
+                }
+            return {"status": "failed", "action": "PARTIAL_CLOSE", "error": err_msg}
 
         # 3. MODIFY SL/TP
         elif action == "MODIFY_SLTP":
@@ -1763,12 +1872,16 @@ class MT5Worker:
             if not target_pos:
                 return {"status": "failed", "action": "MODIFY_SLTP", "error": "Position not found"}
 
+            pos_info = mt5.symbol_info(target_pos.symbol)
+            digits = getattr(pos_info, "digits", 5) if pos_info else 5
+            raw_sl = float(cmd.get("sl", 0.0) or 0.0)
+            raw_tp = float(cmd.get("tp", 0.0) or 0.0)
             mod_request = {
                 "action": mt5.TRADE_ACTION_SLTP,
                 "position": target_pos.ticket,
                 "symbol": target_pos.symbol,
-                "sl": float(cmd.get("sl", 0.0)),
-                "tp": float(cmd.get("tp", 0.0))
+                "sl": round(raw_sl, digits) if raw_sl > 0 else 0.0,
+                "tp": round(raw_tp, digits) if raw_tp > 0 else 0.0
             }
             res = mt5.order_send(mod_request)
             if res and res.retcode == mt5.TRADE_RETCODE_DONE:
@@ -2025,24 +2138,43 @@ class MT5Worker:
             return False
         executed_any = False
         try:
+            action_rank = {
+                "OPEN": 0,
+                "PLACE_PENDING": 0,
+                "PENDING": 0,
+                "MODIFY_SLTP": 1,
+                "MODIFY_PENDING": 1,
+                "PARTIAL_CLOSE": 1,
+                "CLOSE": 2,
+                "CANCEL_PENDING": 2,
+                "DELETE_PENDING": 2,
+            }
+            queued_items = []
             for fname in os.listdir(self.cmd_dir):
                 if not fname.endswith(".json"):
                     continue
                 fpath = os.path.join(self.cmd_dir, fname)
                 cmd_id = fname[:-5]
-
-                # Check if command was already processed in this worker
                 if cmd_id in self.executed_commands:
                     try:
                         os.remove(fpath)
                     except Exception:
                         pass
                     continue
-
                 try:
+                    mtime = os.path.getmtime(fpath)
                     with open(fpath, "r", encoding="utf-8") as f:
                         cmd_data = json.load(f)
-                    
+                    prio = action_rank.get(str(cmd_data.get("action", "")).upper(), 1)
+                    queued_items.append((mtime, prio, fname, fpath, cmd_id, cmd_data))
+                except FileNotFoundError:
+                    continue
+                except Exception as e:
+                    self.logger.error(f"Error reading command {fname}: {e}")
+
+            queued_items.sort(key=lambda item: (item[0], item[1], item[2]))
+            for _, _, fname, fpath, cmd_id, cmd_data in queued_items:
+                try:
                     # Execute immediately (< 10ms)!
                     result = self.execute_trade_command(cmd_id, cmd_data)
                     self.executed_commands.add(cmd_id)
@@ -2064,6 +2196,8 @@ class MT5Worker:
                         pass
                 except Exception as e:
                     self.logger.error(f"Error processing command {fname}: {e}")
+            if executed_any:
+                self.check_fast_position_changes()
         except Exception:
             pass
         return executed_any

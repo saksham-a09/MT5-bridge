@@ -147,3 +147,8 @@ $RECYCLE.BIN/
 *.sublime-workspace
 *.sublime-project
 emergency_accounts.json
+
+#agents
+.agents/
+.taste-skill
+skills-lock.json
